@@ -64,7 +64,7 @@ int main() {
             }
 
             renderer.beginFrame();
-            renderer.drawParticles(sim.getParticles());
+            renderer.drawParticles(sim.getParticles(), sim.getWalls());
             renderer.drawWalls(sim.getWalls());
             renderer.endFrame();
 

@@ -66,58 +66,44 @@ void main() {
     field /= 9.0;
 
     float threshold = 0.15;
-    if (field < 0.01) discard;
+    if (field < threshold * 0.6) discard;
 
-    // Sample neighbors for normal estimation (wider sampling for smoother normals)
-    vec2 step = uTexelSize * 3.0;
-    float fx = texture(uField, vUV + vec2(step.x, 0.0)).r
-             - texture(uField, vUV - vec2(step.x, 0.0)).r;
-    float fy = texture(uField, vUV + vec2(0.0, step.y)).r
-             - texture(uField, vUV - vec2(0.0, step.y)).r;
-    vec2 normal = normalize(vec2(fx, fy) + 1e-6);
-
-    // Deep water color
-    vec3 deepColor = vec3(0.05, 0.15, 0.4);
-    // Surface/shallow color
-    vec3 surfaceColor = vec3(0.2, 0.55, 0.9);
-    // Highlight color
-    vec3 highlightColor = vec3(0.7, 0.85, 1.0);
+    // Cartoon color palette
+    vec3 baseColor    = vec3(0.18, 0.55, 0.92);  // bright blue body
+    vec3 darkColor    = vec3(0.10, 0.32, 0.65);  // darker shade band
+    vec3 highlightCol = vec3(0.65, 0.88, 1.0);   // light highlight
+    vec3 outlineColor = vec3(0.04, 0.15, 0.35);  // dark outline
 
     if (field >= threshold) {
-        // ── Pool of water ──
-        // Smooth edge
-        float edge = smoothstep(threshold, threshold + 0.08, field);
+        // ── Main water body — cel-shaded ──
+        float edge = smoothstep(threshold, threshold + 0.02, field);
 
-        // Fresnel-like effect from normal
-        float fresnel = pow(1.0 - abs(normal.y), 3.0) * 0.5;
+        // Hard outline at the border
+        float outlineBand = 1.0 - smoothstep(threshold, threshold + 0.06, field);
 
-        // Specular highlight (fake light from top-left)
-        vec2 lightDir = normalize(vec2(-0.5, -0.7));
-        float spec = pow(max(dot(normal, lightDir), 0.0), 16.0) * 0.7;
+        // Two-tone cel shading: light vs dark based on density
+        float depth = smoothstep(0.3, 0.9, field);
+        vec3 color = mix(baseColor, darkColor, step(0.45, depth));
 
-        // Depth effect: denser regions are darker
-        float depth = smoothstep(0.25, 1.5, field);
-        vec3 color = mix(surfaceColor, deepColor, depth);
-        color += highlightColor * spec;
-        color += vec3(0.1, 0.2, 0.35) * fresnel;
+        // Cartoon highlight stripe near the top surface
+        // Use vertical gradient from field normal to place highlight
+        vec2 step2 = uTexelSize * 3.0;
+        float fy = texture(uField, vUV + vec2(0.0, step2.y)).r
+                 - texture(uField, vUV - vec2(0.0, step2.y)).r;
+        float topFacing = smoothstep(0.01, 0.06, fy);
+        float highlightBand = topFacing * (1.0 - smoothstep(threshold + 0.05, threshold + 0.20, field));
+        color = mix(color, highlightCol, highlightBand * 0.7);
 
-        // Bright edge rim
-        float rim = smoothstep(threshold, threshold + 0.04, field)
-                  - smoothstep(threshold + 0.04, threshold + 0.12, field);
-        color += highlightColor * rim * 0.5;
+        // Apply outline
+        color = mix(color, outlineColor, outlineBand);
 
         FragColor = vec4(color, edge);
     } else {
-        // ── Droplet ──
-        float droplet = smoothstep(0.02, 0.08, field) * smoothstep(threshold, 0.1, field);
+        // ── Droplet — simple round blob ──
+        float droplet = smoothstep(threshold * 0.5, threshold * 0.8, field)
+                      * smoothstep(threshold, threshold * 0.7, field);
 
-        // Small droplet shading
-        float spec = pow(max(-normal.y * 0.7 + -normal.x * 0.5, 0.0), 8.0) * 0.6;
-        vec3 color = surfaceColor * 0.8 + highlightColor * spec;
-
-        // Bright center
-        float center = smoothstep(0.15, 0.05, abs(field - threshold * 0.5));
-        color += highlightColor * center * 0.3;
+        vec3 color = baseColor;
 
         FragColor = vec4(color, droplet);
     }
@@ -215,6 +201,7 @@ Renderer::~Renderer() {
     if (particleVao) glDeleteVertexArrays(1, &particleVao);
     if (quadVbo) glDeleteBuffers(1, &quadVbo);
     if (quadVao) glDeleteVertexArrays(1, &quadVao);
+    if (fboStencil) glDeleteRenderbuffers(1, &fboStencil);
     if (fboTexture) glDeleteTextures(1, &fboTexture);
     if (fbo) glDeleteFramebuffers(1, &fbo);
     if (blobShader) glDeleteProgram(blobShader);
@@ -235,6 +222,7 @@ void Renderer::initShaders() {
     wallShader = linkProgram(
         compileShader(GL_VERTEX_SHADER, wallVertSrc),
         compileShader(GL_FRAGMENT_SHADER, wallFragSrc));
+
 }
 
 void Renderer::initBuffers() {
@@ -290,6 +278,12 @@ void Renderer::initFBO() {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, fboTexture, 0);
 
+    // Stencil renderbuffer for wall masking
+    glGenRenderbuffers(1, &fboStencil);
+    glBindRenderbuffer(GL_RENDERBUFFER, fboStencil);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, winW, winH);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, fboStencil);
+
     if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
         throw std::runtime_error("Framebuffer not complete");
 
@@ -315,7 +309,7 @@ void Renderer::beginFrame() {
     glfwPollEvents();
 }
 
-void Renderer::drawParticles(const std::vector<Particle>& particles) {
+void Renderer::drawParticles(const std::vector<Particle>& particles, const std::vector<Wall>& walls) {
     // Upload particle positions
     std::vector<float> positions(particles.size() * 2);
     for (size_t i = 0; i < particles.size(); i++) {
@@ -330,11 +324,54 @@ void Renderer::drawParticles(const std::vector<Particle>& particles) {
     float proj[16];
     buildProjection(proj);
 
-    // ── Pass 1: Render blobs to FBO with additive blending ──
+    // ── Pass 1: Render blobs to FBO with stencil wall masking ──
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
     glViewport(0, 0, winW, winH);
     glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
-    glClear(GL_COLOR_BUFFER_BIT);
+    glClear(GL_COLOR_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+
+    // ── Pass 1a: Render thick walls into stencil buffer ──
+    if (!walls.empty()) {
+        glEnable(GL_STENCIL_TEST);
+        glStencilFunc(GL_ALWAYS, 1, 0xFF);
+        glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+        glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE); // no color writes
+
+        float stencilThickness = 62.0f; // just over half the blob point size
+        std::vector<float> stencilVerts;
+        stencilVerts.reserve(walls.size() * 12);
+        for (const auto& w : walls) {
+            float dx = w.x2 - w.x1;
+            float dy = w.y2 - w.y1;
+            float len = std::sqrt(dx * dx + dy * dy);
+            if (len < 1e-6f) continue;
+            float nx = -dy / len * stencilThickness;
+            float ny =  dx / len * stencilThickness;
+            float v0x = w.x1 - nx, v0y = w.y1 - ny;
+            float v1x = w.x1 + nx, v1y = w.y1 + ny;
+            float v2x = w.x2 - nx, v2y = w.y2 - ny;
+            float v3x = w.x2 + nx, v3y = w.y2 + ny;
+            stencilVerts.insert(stencilVerts.end(), {v0x, v0y, v1x, v1y, v2x, v2y});
+            stencilVerts.insert(stencilVerts.end(), {v2x, v2y, v1x, v1y, v3x, v3y});
+        }
+
+        glUseProgram(wallShader);
+        glUniformMatrix4fv(glGetUniformLocation(wallShader, "uProjection"), 1, GL_FALSE, proj);
+        glBindVertexArray(wallVao);
+        glBindBuffer(GL_ARRAY_BUFFER, wallVbo);
+        glBufferData(GL_ARRAY_BUFFER,
+                     static_cast<GLsizeiptr>(stencilVerts.size() * sizeof(float)),
+                     stencilVerts.data(), GL_DYNAMIC_DRAW);
+        glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(stencilVerts.size() / 2));
+        glBindVertexArray(0);
+
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    }
+
+    // ── Pass 1b: Render blobs — only where stencil is 0 (not a wall) ──
+    glEnable(GL_STENCIL_TEST);
+    glStencilFunc(GL_EQUAL, 0, 0xFF);
+    glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
 
     glBlendFunc(GL_ONE, GL_ONE); // additive
     glUseProgram(blobShader);
@@ -345,6 +382,8 @@ void Renderer::drawParticles(const std::vector<Particle>& particles) {
     glBindVertexArray(particleVao);
     glDrawArrays(GL_POINTS, 0, static_cast<GLsizei>(particles.size()));
     glBindVertexArray(0);
+
+    glDisable(GL_STENCIL_TEST);
 
     // ── Pass 2: Draw fullscreen quad with water shader ──
     glBindFramebuffer(GL_FRAMEBUFFER, 0);

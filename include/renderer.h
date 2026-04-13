@@ -12,7 +12,7 @@ public:
 
     bool shouldClose() const;
     void beginFrame();
-    void drawParticles(const std::vector<Particle>& particles);
+    void drawParticles(const std::vector<Particle>& particles, const std::vector<Wall>& walls);
     void drawWalls(const std::vector<Wall>& walls);
     void endFrame();
     GLFWwindow* getWindow() const { return window; }
@@ -30,6 +30,7 @@ private:
     // Offscreen FBO for metaball field
     GLuint fbo = 0;
     GLuint fboTexture = 0;
+    GLuint fboStencil = 0;
 
     // Pass 2: fullscreen quad with water shader
     GLuint waterShader = 0;
